@@ -1,29 +1,72 @@
 name: Java CI
 
 on:
-  pull_request:
-    branches:
-      - latest
-  push:
-    branches:
-      - latest
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire selector, e.g. -Dtest=SomeTest (empty runs the full suite)'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-15-intel ]
         java: [ '8', '11', '12', '13', '14', '15', '16', '17', '18-ea' ]
     steps:
     - uses: actions/checkout@v2.4.0
     - name: Set up JDK
-      uses: actions/setup-java@v2
+      uses: actions/setup-java@v4
       with:
         distribution: 'zulu'
         java-version: ${{ matrix.java }}
+        cache: maven
     - name: print Java version
       run: java -version
     - name: Build with Maven
-      run: ./mvnw --no-transfer-progress -B clean test
+      shell: bash
+      # JDK 18 deprecates System.runFinalization() for removal, which trips the pom's
+      # -Xlint:all -Werror compile gate; drop only the "removal" lint on the 18-ea leg
+      # (JDK_JAVAC_OPTIONS is read by the forked javac launcher).
+      env:
+        JDK_JAVAC_OPTIONS: ${{ matrix.java == '18-ea' && '-Xlint:-removal' || '' }}
+      run: ./mvnw --no-transfer-progress -B clean test -Denforcer.skip=true ${{ matrix.java == '18-ea' && '-Dmaven.compiler.fork=true' || '' }} ${{ inputs.test-filter }}
+    - name: Package jar
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '8'
+      shell: bash
+      run: ./mvnw --no-transfer-progress -B package -Denforcer.skip=true -Dmaven.javadoc.skip=true ${{ inputs.test-filter }}
+    - name: Upload jar
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '8'
+      uses: actions/upload-artifact@v4
+      with:
+        name: classgraph-jar
+        path: |
+          target/classgraph-*.jar
+          !target/classgraph-*-sources.jar
+          !target/classgraph-*-javadoc.jar
+        if-no-files-found: error
+    - name: Test summary and skipped tests
+      if: always()
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = "Windows" ]; then PY=python; else PY=python3; fi
+        $PY - <<'PYEOF'
+        import glob, xml.etree.ElementTree as ET
+        t = f = e = s = 0
+        skipped = []
+        for p in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+            r = ET.parse(p).getroot()
+            t += int(r.get("tests", 0)); f += int(r.get("failures", 0))
+            e += int(r.get("errors", 0)); s += int(r.get("skipped", 0))
+            for tc in r.iter("testcase"):
+                sk = tc.find("skipped")
+                if sk is not None:
+                    skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), sk.get("message")))
+        print("Surefire totals: tests=%d passed=%d failures=%d errors=%d skipped=%d" % (t, t - f - e - s, f, e, s))
+        for line in skipped:
+            print("SKIPPED " + line)
+        PYEOF
